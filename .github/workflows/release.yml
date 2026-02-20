@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            runner: ubuntu-latest
+            spc: spc-linux-x86_64
+
+          - target: linux-aarch64
+            runner: ubuntu-24.04-arm
+            spc: spc-linux-aarch64
+
+          - target: macos-aarch64
+            runner: macos-latest
+            spc: spc-macos-aarch64
+
+          - target: macos-x86_64
+            runner: macos-13
+            spc: spc-macos-x86_64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # PHP is only needed here to build the PHAR; the end user needs none.
+      - name: Set up PHP (build-time only)
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: pdo_sqlite, openssl, curl, mbstring
+          tools: composer
+
+      - name: Install Composer dependencies
+        run: composer install --no-dev --optimize-autoloader
+
+      - name: Build PHAR
+        run: php bill-tracker app:build bill-tracker --build-version=${{ github.ref_name }}
+
+      # ------------------------------------------------------------------ #
+      # Static PHP binary — bundled into the final standalone executable    #
+      # Cache the downloaded sources and the compiled buildroot across runs #
+      # so the expensive compile step only happens when extensions change.  #
+      # ------------------------------------------------------------------ #
+      - name: Download spc (static-php-cli)
+        run: |
+          curl -fsSL "https://dl.static-php.dev/static-php-cli/spc-bin/nightly/${{ matrix.spc }}" -o spc
+          chmod +x spc
+
+      - name: Cache SPC build artefacts
+        id: spc-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            downloads/
+            buildroot/
+          key: spc-php83-${{ matrix.target }}-${{ hashFiles('.github/workflows/release.yml') }}
+
+      - name: Download PHP + extension sources
+        if: steps.spc-cache.outputs.cache-hit != 'true'
+        run: |
+          ./spc download --with-php=8.3 \
+            "bcmath,ctype,curl,dom,fileinfo,filter,iconv,json,mbstring,openssl,pdo,pdo_sqlite,simplexml,tokenizer,xml,xmlreader,xmlwriter,zlib"
+
+      - name: Compile static PHP CLI
+        if: steps.spc-cache.outputs.cache-hit != 'true'
+        run: |
+          ./spc build \
+            "bcmath,ctype,curl,dom,fileinfo,filter,iconv,json,mbstring,openssl,pdo,pdo_sqlite,simplexml,tokenizer,xml,xmlreader,xmlwriter,zlib" \
+            --build-cli
+
+      # Prepend the static PHP binary to the PHAR.
+      # PHP reads the PHAR stub (__HALT_COMPILER) after its own image,
+      # so the combined file is a valid self-contained executable.
+      - name: Create standalone binary
+        run: |
+          cat buildroot/bin/php builds/bill-tracker > builds/bill-tracker-${{ matrix.target }}
+          chmod +x builds/bill-tracker-${{ matrix.target }}
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bill-tracker-${{ matrix.target }}
+          path: builds/bill-tracker-${{ matrix.target }}
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/bill-tracker-*
+          generate_release_notes: true
