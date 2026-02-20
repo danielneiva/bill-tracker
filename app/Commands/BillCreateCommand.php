@@ -2,6 +2,7 @@
 
 namespace App\Commands;
 
+use App\Issuers\IssuerRegistry;
 use App\Models\Bill;
 use App\Models\BillPayment;
 use App\Services\BillService;
@@ -15,11 +16,12 @@ class BillCreateCommand extends Command
         {--name= : Name of the bill}
         {--amount= : Fixed amount (leave blank for variable)}
         {--due-day= : Day of month the bill is due (1-28)}
-        {--gmail-query= : Gmail search query for fetching invoices (e.g. from:billing@netflix.com)}';
+        {--gmail-query= : Gmail search query for fetching invoices (e.g. from:billing@netflix.com)}
+        {--issuer= : Issuer slug (e.g. cemig, enel) for structured data extraction}';
 
     protected $description = 'Create a new recurring bill';
 
-    public function handle(GmailService $gmailService, BillService $billService): int
+    public function handle(GmailService $gmailService, BillService $billService, IssuerRegistry $issuerRegistry): int
     {
         $name = $this->option('name') ?: $this->ask('Bill name');
 
@@ -48,17 +50,35 @@ class BillCreateCommand extends Command
             $gmailQuery = $this->ask('Gmail search query (leave blank to skip)', '') ?: null;
         }
 
+        // Resolve issuer
+        $issuerSlug = $this->option('issuer');
+        if ($issuerSlug === null && ! empty($issuerRegistry->slugs())) {
+            $choices = array_merge(['(none)'], $issuerRegistry->slugs());
+            $chosen = $this->choice('Issuer (for data extraction)', $choices, 0);
+            $issuerSlug = $chosen === '(none)' ? null : $chosen;
+        }
+
+        if ($issuerSlug !== null && ! $issuerRegistry->get($issuerSlug)) {
+            $this->error("Unknown issuer '{$issuerSlug}'. Available: " . implode(', ', $issuerRegistry->slugs()));
+
+            return self::FAILURE;
+        }
+
         $bill = Bill::create([
             'name'        => $name,
             'amount'      => $amount,
             'due_day'     => (int) $dueDay,
             'gmail_query' => $gmailQuery,
+            'issuer'      => $issuerSlug,
         ]);
 
         $amountDisplay = $amount !== null ? number_format($amount, 2) : 'variable';
         $this->info("Bill '{$name}' created (amount: {$amountDisplay}, due day: {$dueDay}).");
         if ($gmailQuery) {
             $this->line("Gmail query: {$gmailQuery}");
+        }
+        if ($issuerSlug) {
+            $this->line("Issuer: {$issuerSlug}");
         }
 
         // If a Gmail query is configured, fetch historical emails

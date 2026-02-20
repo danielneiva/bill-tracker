@@ -2,6 +2,7 @@
 
 namespace App\Commands;
 
+use App\Issuers\IssuerRegistry;
 use App\Models\Bill;
 use App\Models\BillPayment;
 use App\Services\BillService;
@@ -15,7 +16,7 @@ class BillListCommand extends Command
 
     protected $description = 'List all bills and their payment status for a given month';
 
-    public function handle(BillService $billService): int
+    public function handle(BillService $billService, IssuerRegistry $issuerRegistry): int
     {
         $monthOption = $this->option('month') ?: now()->format('Y-m');
 
@@ -40,7 +41,7 @@ class BillListCommand extends Command
         $this->line("Bills for <info>{$monthOption}</info>");
         $this->newLine();
 
-        $rows = $bills->map(function (Bill $bill) use ($year, $month) {
+        $rows = $bills->map(function (Bill $bill) use ($year, $month, $issuerRegistry) {
             /** @var BillPayment|null $payment */
             $payment = $bill->payments->first();
             $dueDate = $bill->dueDateFor($year, $month);
@@ -53,11 +54,26 @@ class BillListCommand extends Command
                     : 'Variable';
             }
 
+            // Show actual amount from metadata if different
+            if ($payment && $payment->metadata && isset($payment->metadata['actual_amount'])) {
+                $actualAmount = $payment->metadata['actual_amount'];
+                if ((float) $actualAmount !== (float) ($payment->amount ?? 0)) {
+                    $amountDisplay = number_format($actualAmount, 2);
+                }
+            }
+
             $status = $this->formatStatus($payment, $dueDate);
             $paidAt = $payment?->paid_at?->format('Y-m-d H:i') ?? '-';
 
+            $issuerName = '-';
+            if ($bill->hasIssuer()) {
+                $issuer = $issuerRegistry->get($bill->issuer);
+                $issuerName = $issuer ? $issuer->name() : $bill->issuer;
+            }
+
             return [
                 $bill->name,
+                $issuerName,
                 $amountDisplay,
                 $dueDate->format('Y-m-d'),
                 $status,
@@ -66,7 +82,7 @@ class BillListCommand extends Command
         });
 
         $this->table(
-            ['Name', 'Amount', 'Due Date', 'Status', 'Paid At'],
+            ['Name', 'Issuer', 'Amount', 'Due Date', 'Status', 'Paid At'],
             $rows->toArray()
         );
 

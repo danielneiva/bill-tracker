@@ -3,6 +3,7 @@
 namespace App\Commands;
 
 use App\Models\Bill;
+use App\Services\BillPaymentService;
 use App\Services\BillService;
 use LaravelZero\Framework\Commands\Command;
 
@@ -15,7 +16,7 @@ class BillPayCommand extends Command
 
     protected $description = 'Mark a bill as paid for the current month';
 
-    public function handle(BillService $billService): int
+    public function handle(BillService $billService, BillPaymentService $billPaymentService): int
     {
         $year = now()->year;
         $month = now()->month;
@@ -46,7 +47,7 @@ class BillPayCommand extends Command
 
         $notes = $this->option('notes') ?: null;
 
-        $billService->markAsPaid($payment, $amount, $notes);
+        $billPaymentService->markAsPaid($payment, $amount, $notes);
 
         $this->info("Bill '{$bill->name}' marked as paid: $".number_format($amount, 2).'.');
 

@@ -2,6 +2,9 @@
 
 namespace App\Providers;
 
+use App\Issuers\Cemig\CemigIssuer;
+use App\Issuers\IssuerRegistry;
+use App\Services\BillPaymentService;
 use App\Services\BillService;
 use App\Services\GmailService;
 use Illuminate\Support\ServiceProvider;
@@ -34,5 +37,14 @@ class AppServiceProvider extends ServiceProvider
         $this->app->singleton(GmailService::class , fn() => new GmailService());
 
         $this->app->bind(BillService::class , fn() => new BillService());
+
+        $this->app->bind(BillPaymentService::class , fn() => new BillPaymentService());
+
+        $this->app->singleton(IssuerRegistry::class , function () {
+            $registry = new IssuerRegistry();
+            $registry->register(new CemigIssuer());
+            // Register new issuers here
+            return $registry;
+        });
     }
 }

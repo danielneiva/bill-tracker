@@ -2,8 +2,11 @@
 
 namespace App\Commands;
 
+use App\Issuers\IssuerRegistry;
+use App\Issuers\ParsedInvoice;
 use App\Models\Bill;
 use App\Models\BillPayment;
+use App\Services\BillPaymentService;
 use App\Services\BillService;
 use App\Services\GmailService;
 use Illuminate\Support\Carbon;
@@ -16,8 +19,12 @@ class BillFetchCommand extends Command
 
     protected $description = 'Fetch billing emails from Gmail for a specific bill';
 
-    public function handle(GmailService $gmailService, BillService $billService): int
-    {
+    public function handle(
+        GmailService $gmailService,
+        BillService $billService,
+        IssuerRegistry $issuerRegistry,
+        BillPaymentService $billPaymentService,
+    ): int {
         if (! $gmailService->isConfigured()) {
             $this->error('Gmail IMAP credentials not configured.');
             $this->newLine();
@@ -42,17 +49,23 @@ class BillFetchCommand extends Command
             return self::FAILURE;
         }
 
+        // Resolve the issuer (if configured)
+        $issuer = $bill->hasIssuer() ? $issuerRegistry->get($bill->issuer) : null;
+
         $fromDate = $this->resolveFromDate();
 
-        $this->line('<info>Bill:</info>  '.$bill->name);
-        $this->line('<info>Query:</info> '.$bill->gmail_query.' after:'.$fromDate->format('Y/m/d'));
-        $this->line('<info>From:</info>  '.$fromDate->toDateString().' (most recent due date − 2 days)');
+        $this->line('<info>Bill:</info>  ' . $bill->name);
+        $this->line('<info>Query:</info> ' . $bill->gmail_query . ' after:' . $fromDate->format('Y/m/d'));
+        if ($issuer) {
+            $this->line('<info>Issuer:</info> ' . $issuer->name());
+        }
+        $this->line('<info>From:</info>  ' . $fromDate->toDateString() . ' (most recent due date − 2 days)');
         $this->newLine();
 
         try {
             $messages = $gmailService->searchMessages($bill, $fromDate, config('gmail.max_results', 25));
         } catch (\Exception $e) {
-            $this->error('Gmail IMAP error: '.$e->getMessage());
+            $this->error('Gmail IMAP error: ' . $e->getMessage());
 
             return self::FAILURE;
         }
@@ -74,25 +87,14 @@ class BillFetchCommand extends Command
         }
 
         $this->table(['Subject', 'Date', 'From', 'Attachments'], $rows);
-        $this->line($messages->count().' message(s) found.');
+        $this->line($messages->count() . ' message(s) found.');
         $this->newLine();
 
-        // Download attachments and link to bill payments
+        // Download attachments and process with issuer
         $invoicesDir = $this->resolveInvoicesDir($bill);
         $savedCount = 0;
 
         foreach ($messages as $message) {
-            if (! $message->hasAttachments()) {
-                continue;
-            }
-
-            $saved = $gmailService->saveAttachments($message, $invoicesDir);
-
-            if (empty($saved)) {
-                continue;
-            }
-
-            // Determine which payment cycle this email belongs to
             $emailDate = $message->getDate()?->toDate();
             if (! $emailDate) {
                 continue;
@@ -100,20 +102,60 @@ class BillFetchCommand extends Command
 
             $payment = $this->resolvePayment($bill, $billService, Carbon::parse($emailDate));
 
-            // If multiple PDFs, let the user choose which is the invoice
-            if (count($saved) > 1) {
-                $choices = array_map(fn ($path) => basename($path), $saved);
-                $chosen = $this->choice('Multiple PDFs found. Which is the invoice?', $choices);
-                $invoicePath = $saved[array_search($chosen, $choices)];
-            } else {
-                $invoicePath = $saved[0];
+            // Parse email body with issuer
+            $emailParsed = null;
+            if ($issuer) {
+                $htmlBody = $message->getHTMLBody() ?? $message->getTextBody() ?? '';
+                if ($htmlBody) {
+                    $emailParsed = $issuer->parseEmail($htmlBody);
+                }
             }
 
-            $relativePath = str_replace(storage_path('app').DIRECTORY_SEPARATOR, '', $invoicePath);
-            $payment->update(['invoice' => $relativePath]);
+            // Download PDF attachments
+            $invoicePath = null;
+            if ($message->hasAttachments()) {
+                $saved = $gmailService->saveAttachments($message, $invoicesDir);
 
-            $savedCount += count($saved);
-            $this->line('<info>Saved:</info> '.basename($saved[0]).' → '.$bill->name.' ('.$payment->due_date->format('Y-m').')');
+                if (! empty($saved)) {
+                    if (count($saved) > 1) {
+                        $choices = array_map(fn ($path) => basename($path), $saved);
+                        $chosen = $this->choice('Multiple PDFs found. Which is the invoice?', $choices);
+                        $invoicePath = $saved[array_search($chosen, $choices)];
+                    } else {
+                        $invoicePath = $saved[0];
+                    }
+
+                    $relativePath = str_replace(storage_path('app') . DIRECTORY_SEPARATOR, '', $invoicePath);
+                    $payment->update(['invoice' => $relativePath]);
+
+                    $savedCount += count($saved);
+                    $this->line('<info>Saved:</info> ' . basename($invoicePath) . ' → ' . $bill->name . ' (' . $payment->due_date->format('Y-m') . ')');
+                }
+            }
+
+            // Parse PDF with issuer
+            $pdfParsed = null;
+            if ($issuer && $invoicePath) {
+                $pdfParsed = $issuer->parsePdf($invoicePath);
+            }
+
+            // Merge and apply issuer data
+            if ($issuer && ($emailParsed || $pdfParsed)) {
+                $merged = $emailParsed ?? new ParsedInvoice();
+                if ($pdfParsed) {
+                    $merged = $merged->merge($pdfParsed);
+                }
+
+                if ($merged->hasData()) {
+                    $billPaymentService->updateFromParsedInvoice($payment, $merged);
+
+                    $this->line('<comment>Issuer data extracted:</comment>');
+                    $metaArray = $merged->toMetadataArray();
+                    foreach ($metaArray as $key => $value) {
+                        $this->line("  {$key}: {$value}");
+                    }
+                }
+            }
         }
 
         if ($savedCount > 0) {
@@ -180,7 +222,7 @@ class BillFetchCommand extends Command
     {
         $safeName = preg_replace('/[^a-zA-Z0-9_-]/', '_', strtolower($bill->name));
 
-        return storage_path('app/invoices/'.$safeName);
+        return storage_path('app/invoices/' . $safeName);
     }
 
     /**
@@ -189,8 +231,6 @@ class BillFetchCommand extends Command
      */
     private function resolvePayment(Bill $bill, BillService $billService, Carbon $emailDate): BillPayment
     {
-        // If the email arrived before the due day this month, it's for the current month's cycle.
-        // If after, it's for next month's cycle.
         $year = $emailDate->year;
         $month = $emailDate->month;
 

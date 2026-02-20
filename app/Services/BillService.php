@@ -26,19 +26,8 @@ class BillService
         $dueDate = $bill->dueDateFor($year, $month);
 
         return BillPayment::firstOrCreate(
-            ['bill_id' => $bill->id, 'due_date' => $dueDate],
-            ['amount' => $bill->amount ?? 0]
+        ['bill_id' => $bill->id, 'due_date' => $dueDate],
+        ['amount' => $bill->amount ?? 0]
         );
-    }
-
-    public function markAsPaid(BillPayment $payment, float $amount, ?string $notes = null): BillPayment
-    {
-        $payment->update([
-            'amount' => $amount,
-            'paid_at' => now(),
-            'notes' => $notes,
-        ]);
-
-        return $payment->fresh();
     }
 }

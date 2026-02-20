@@ -14,12 +14,14 @@ class BillPayment extends Model
         'paid_at',
         'notes',
         'invoice',
+        'metadata',
     ];
 
     protected $casts = [
         'amount' => 'float',
         'due_date' => 'date',
         'paid_at' => 'datetime',
+        'metadata' => 'array',
     ];
 
     public function bill(): BelongsTo

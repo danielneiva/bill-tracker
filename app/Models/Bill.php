@@ -13,6 +13,7 @@ class Bill extends Model
         'amount',
         'due_day',
         'gmail_query',
+        'issuer',
     ];
 
     protected $casts = [
@@ -33,6 +34,11 @@ class Bill extends Model
     public function hasGmailQuery(): bool
     {
         return !empty($this->gmail_query);
+    }
+
+    public function hasIssuer(): bool
+    {
+        return !empty($this->issuer);
     }
 
     public function dueDateFor(int $year, int $month): Carbon
