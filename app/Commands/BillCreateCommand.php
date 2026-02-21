@@ -3,8 +3,10 @@
 namespace App\Commands;
 
 use App\Issuers\IssuerRegistry;
+use App\Issuers\ParsedInvoice;
 use App\Models\Bill;
 use App\Models\BillPayment;
+use App\Services\BillPaymentService;
 use App\Services\BillService;
 use App\Services\GmailService;
 use Illuminate\Support\Carbon;
@@ -84,7 +86,7 @@ class BillCreateCommand extends Command
         // If a Gmail query is configured, fetch historical emails
         if ($gmailQuery && $gmailService->isConfigured()) {
             $this->newLine();
-            $this->importHistoricalEmails($bill, $gmailService, $billService);
+            $this->importHistoricalEmails($bill, $gmailService, $billService, $issuerRegistry, app(BillPaymentService::class));
         }
 
         return self::SUCCESS;
@@ -95,8 +97,13 @@ class BillCreateCommand extends Command
      * create BillPayments, download invoices, and let the user
      * mark which payments are still unpaid.
      */
-    private function importHistoricalEmails(Bill $bill, GmailService $gmailService, BillService $billService): void
-    {
+    private function importHistoricalEmails(
+        Bill $bill,
+        GmailService $gmailService,
+        BillService $billService,
+        IssuerRegistry $issuerRegistry,
+        BillPaymentService $billPaymentService,
+    ): void {
         $this->line('<comment>Fetching historical emails...</comment>');
 
         try {
@@ -115,7 +122,10 @@ class BillCreateCommand extends Command
 
         $this->info($messages->count().' email(s) found.');
 
-        // Create bill payments and download attachments
+        // Resolve issuer (if configured)
+        $issuer = $bill->hasIssuer() ? $issuerRegistry->get($bill->issuer) : null;
+
+        // Create bill payments, download attachments, and run issuer parsing
         $invoicesDir = $this->resolveInvoicesDir($bill);
         $payments = [];
 
@@ -127,7 +137,17 @@ class BillCreateCommand extends Command
 
             $payment = $this->resolvePayment($bill, $billService, Carbon::parse($emailDate));
 
+            // Parse email body with issuer
+            $emailParsed = null;
+            if ($issuer) {
+                $htmlBody = $message->getHTMLBody() ?? $message->getTextBody() ?? '';
+                if ($htmlBody) {
+                    $emailParsed = $issuer->parseEmail($htmlBody);
+                }
+            }
+
             // Download PDF attachments
+            $invoicePath = null;
             if ($message->hasAttachments()) {
                 $saved = $gmailService->saveAttachments($message, $invoicesDir);
 
@@ -147,8 +167,30 @@ class BillCreateCommand extends Command
                 }
             }
 
+            // Parse PDF with issuer
+            $pdfParsed = null;
+            if ($issuer && $invoicePath) {
+                $pdfParsed = $issuer->parsePdf($invoicePath);
+            }
+
+            // Merge and apply issuer data
+            if ($issuer && ($emailParsed || $pdfParsed)) {
+                $merged = $emailParsed ?? new ParsedInvoice();
+                if ($pdfParsed) {
+                    $merged = $merged->merge($pdfParsed);
+                }
+
+                if ($merged->hasData()) {
+                    $billPaymentService->updateFromParsedInvoice($payment, $merged);
+                    $this->line('<comment>  ↳ Issuer data:</comment> '
+                        . ($merged->amount !== null ? 'R$ '.number_format($merged->amount, 2) : '')
+                        . ($merged->metadata['consumption_kwh'] ?? null ? ' | '.$merged->metadata['consumption_kwh'].' kWh' : '')
+                    );
+                }
+            }
+
             // Collect unique payments (avoid duplicates if multiple emails map to same cycle)
-            $payments[$payment->id] = $payment;
+            $payments[$payment->id] = $payment->fresh();
         }
 
         if (empty($payments)) {
@@ -161,9 +203,11 @@ class BillCreateCommand extends Command
         // Show payment summary
         $rows = [];
         foreach ($payments as $payment) {
-            $rows[] = [$payment->due_date->format('Y-m-d'), $payment->invoice ? '✓' : ''];
+            $amount = $payment->amount > 0 ? number_format($payment->amount, 2) : '-';
+            $kwh = $payment->metadata['consumption_kwh'] ?? '-';
+            $rows[] = [$payment->due_date->format('Y-m-d'), $amount, $kwh, $payment->invoice ? '✓' : ''];
         }
-        $this->table(['Due Date', 'Invoice'], $rows);
+        $this->table(['Due Date', 'Amount', 'kWh', 'Invoice'], $rows);
 
         // Ask about unpaid bills
         $hasUnpaid = $this->confirm('Are there any unpaid bills from these?', false);

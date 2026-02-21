@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Casts\MoneyCast;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Carbon;
@@ -17,7 +18,7 @@ class Bill extends Model
     ];
 
     protected $casts = [
-        'amount' => 'float',
+        'amount' => MoneyCast::class ,
         'due_day' => 'integer',
     ];
 

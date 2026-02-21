@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Casts\MoneyCast;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
@@ -18,7 +19,7 @@ class BillPayment extends Model
     ];
 
     protected $casts = [
-        'amount' => 'float',
+        'amount' => MoneyCast::class ,
         'due_date' => 'date',
         'paid_at' => 'datetime',
         'metadata' => 'array',
